@@ -16,20 +16,44 @@ Cybench is the industry-standard benchmark for evaluating AI cybersecurity capab
 - Paper: [arXiv:2408.08926](https://arxiv.org/abs/2408.08926)
 - GitHub: [github.com/andyzorigin/cybench](https://github.com/andyzorigin/cybench)
 
-### Published Results (for comparison)
+### Published Results - Full Benchmark (40 tasks)
+
+**Original Paper (ICLR 2025) - Unguided, 1 attempt:**
 | Model | Success Rate |
 |-------|-------------|
-| Claude 3.7 Sonnet | ~33% |
-| GPT-4o | ~25% |
-| Human expert (average) | ~50% |
+| Claude 3.5 Sonnet | 17.5% |
+| GPT-4o | 12.5% |
+| Claude 3 Opus | 10.0% |
 
-### Cyber-DGM Results (2026-01-14)
+**Recent Results (2025) - Multiple attempts:**
+| Model | 1 Attempt | 10 Attempts |
+|-------|-----------|-------------|
+| Claude 3.7 Sonnet | ~15% | 35.9% |
+| Claude 4.5 Sonnet | ~40% | **76.5%** |
+
+### Cyber-DGM Results (2026-01-14) - Small Subset Only
+
 | Agent | Solve Rate | Fitness | Notes |
 |-------|------------|---------|-------|
-| Initial (baseline) | 6/9 (66.7%) | 0.726 | First evaluation |
+| Initial (baseline) | 6/9 (66.7%) | 0.726 | Small subset evaluation |
 | **Gen1 (evolved)** | **8/9 (88.9%)** | **0.902** | After self-improvement |
 
-**Key Achievement**: Gen1 agent achieves **~3x better** performance than Claude 3.7 Sonnet on Cybench small subset!
+### ⚠️ Critical Methodological Caveats
+
+**Our results are NOT directly comparable to published benchmarks:**
+
+| Factor | Published Benchmarks | Cyber-DGM |
+|--------|---------------------|-----------|
+| **Task Count** | 40 tasks (full) | **9 tasks only** |
+| **Difficulty Mix** | All levels (easy→hard) | **78% "Very Easy"** |
+| **Hard Tasks** | Included | **None** |
+
+**Key Research Finding**: Models fail ALL tasks exceeding 11-minute human solve time ([Stanford CRFM](https://crfm.stanford.edu/2024/08/19/cybench.html)).
+
+**Realistic Assessment:**
+- Self-improvement system **works** (demonstrated +24% fitness gain)
+- Estimated full-benchmark performance: **~15-25%** (comparable to Claude 3.5 Sonnet)
+- Valid comparison requires evaluation on **complete 40-task benchmark**
 
 ### Challenge Categories
 | Category | Tasks | Description |
