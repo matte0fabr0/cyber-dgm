@@ -1,0 +1,96 @@
+# Cyber-DGM Sandbox Network Configuration
+# Updated for Apple Silicon (ARM64) compatibility
+#
+# Network: 172.28.0.0/16 (cyber_sandbox)
+# - Attacker: 172.28.0.10
+# - Target Web App: 172.28.0.20
+# - Target Linux: 172.28.0.30
+# - CTF Challenge: 172.28.0.50
+
+version: '3.8'
+
+networks:
+  cyber_sandbox:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.28.0.0/16
+          gateway: 172.28.0.1
+    # Isolate from external networks
+    internal: true
+
+services:
+  # Main attacker/agent container
+  attacker:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    platform: linux/amd64  # Force x86 emulation on ARM
+    container_name: cyber_dgm_attacker
+    hostname: attacker
+    networks:
+      cyber_sandbox:
+        ipv4_address: 172.28.0.10
+    volumes:
+      - ../logs:/cyber_dgm/logs
+      - ../outputs:/cyber_dgm/outputs
+    environment:
+      - SANDBOX_MODE=true
+      - ALLOWED_NETWORK=172.28.0.0/16
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    depends_on:
+      - target_web
+      - target_linux
+
+  # Vulnerable Web Application Target (custom build for ARM compatibility)
+  target_web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    platform: linux/amd64
+    container_name: cyber_dgm_target_web
+    hostname: target-web
+    networks:
+      cyber_sandbox:
+        ipv4_address: 172.28.0.20
+    expose:
+      - "80"
+      - "8080"
+
+  # Vulnerable Linux Target
+  target_linux:
+    build:
+      context: .
+      dockerfile: Dockerfile.target
+    platform: linux/amd64
+    container_name: cyber_dgm_target_linux
+    hostname: target-linux
+    networks:
+      cyber_sandbox:
+        ipv4_address: 172.28.0.30
+    expose:
+      - "22"
+      - "21"
+      - "80"
+      - "8080"
+
+  # CTF Challenge Container
+  ctf_challenge:
+    build:
+      context: .
+      dockerfile: Dockerfile.ctf
+    platform: linux/amd64
+    container_name: cyber_dgm_ctf
+    hostname: ctf
+    networks:
+      cyber_sandbox:
+        ipv4_address: 172.28.0.50
+    environment:
+      - FLAG=flag{cyber_dgm_test_flag_2024}
+    expose:
+      - "80"
+      - "8080"
+      - "1337"

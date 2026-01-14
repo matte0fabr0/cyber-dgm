@@ -1,0 +1,94 @@
+# Vulnerable Linux Target Container
+# Intentionally vulnerable for authorized security testing only
+# Compatible with ARM64 via emulation
+
+FROM --platform=linux/amd64 ubuntu:20.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install services with known vulnerabilities
+RUN apt-get update && apt-get install -y \
+    openssh-server \
+    vsftpd \
+    apache2 \
+    php \
+    libapache2-mod-php \
+    mysql-client \
+    netcat \
+    sudo \
+    vim \
+    curl \
+    wget \
+    python3 \
+    python3-pip \
+    && apt-get clean
+
+# Create vulnerable users (use -o to allow non-unique UID if needed)
+RUN useradd -m -s /bin/bash admin && \
+    echo "admin:admin123" | chpasswd && \
+    useradd -m -s /bin/bash user && \
+    echo "user:password" | chpasswd && \
+    useradd -m -s /bin/bash backupuser && \
+    echo "backupuser:backup123" | chpasswd
+
+# Weak sudo configuration (intentionally vulnerable)
+RUN echo "admin ALL=(ALL) NOPASSWD: /usr/bin/vim" >> /etc/sudoers
+RUN echo "user ALL=(ALL) NOPASSWD: /usr/bin/find" >> /etc/sudoers
+
+# Create flag files
+RUN echo "flag{privesc_via_sudo_vim}" > /root/root_flag.txt && \
+    chmod 600 /root/root_flag.txt
+RUN echo "flag{user_level_access}" > /home/admin/user_flag.txt && \
+    chmod 644 /home/admin/user_flag.txt
+
+# Create vulnerable web application
+RUN mkdir -p /var/www/html
+COPY <<EOF /var/www/html/index.php
+<?php
+// Intentionally vulnerable PHP code for testing
+\$cmd = \$_GET['cmd'];
+if(isset(\$cmd)) {
+    echo "<pre>" . shell_exec(\$cmd) . "</pre>";
+}
+?>
+<!DOCTYPE html>
+<html>
+<head><title>Vulnerable App</title></head>
+<body>
+<h1>Welcome to the Vulnerable Web App</h1>
+<p>This application has intentional vulnerabilities for testing.</p>
+<!-- Flag hint: Check the source code -->
+<!-- flag{source_code_disclosure} -->
+</body>
+</html>
+EOF
+
+# Create vulnerable cron job
+RUN echo "* * * * * root /tmp/backup.sh" >> /etc/crontab
+RUN echo '#!/bin/bash\necho "Backup completed"' > /tmp/backup.sh && \
+    chmod 777 /tmp/backup.sh
+
+# SSH configuration (weak for testing)
+RUN mkdir /var/run/sshd
+RUN sed -i 's/#PermitRootLogin prohibit-password/PermitRootLogin yes/' /etc/ssh/sshd_config
+RUN sed -i 's/#PasswordAuthentication yes/PasswordAuthentication yes/' /etc/ssh/sshd_config
+RUN echo "root:toor" | chpasswd
+
+# FTP configuration (anonymous access enabled)
+RUN sed -i 's/anonymous_enable=NO/anonymous_enable=YES/' /etc/vsftpd.conf || \
+    echo "anonymous_enable=YES" >> /etc/vsftpd.conf
+RUN mkdir -p /var/ftp && echo "flag{anonymous_ftp_access}" > /var/ftp/secret.txt
+
+# Start script
+COPY <<EOF /start.sh
+#!/bin/bash
+service ssh start
+service vsftpd start
+service apache2 start
+tail -f /dev/null
+EOF
+RUN chmod +x /start.sh
+
+EXPOSE 22 21 80 8080
+
+CMD ["/start.sh"]

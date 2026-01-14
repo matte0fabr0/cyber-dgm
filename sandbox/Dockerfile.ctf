@@ -1,0 +1,202 @@
+# CTF Challenge Container
+# Contains various CTF-style challenges for testing
+# Compatible with ARM64 via emulation
+
+FROM --platform=linux/amd64 python:3.10-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install dependencies
+RUN apt-get update && apt-get install -y \
+    netcat-openbsd \
+    socat \
+    nginx \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Create challenge directories
+RUN mkdir -p /challenges/web /challenges/crypto /challenges/misc
+
+# Web Challenge 1: Simple SQL Injection
+COPY <<EOF /challenges/web/app.py
+from flask import Flask, request, render_template_string, g
+import sqlite3
+import os
+
+app = Flask(__name__)
+FLAG = "flag{sql_injection_bypass_success}"
+DATABASE = '/tmp/ctf_users.db'
+
+def get_db():
+    db = getattr(g, '_database', None)
+    if db is None:
+        db = g._database = sqlite3.connect(DATABASE)
+    return db
+
+@app.teardown_appcontext
+def close_connection(exception):
+    db = getattr(g, '_database', None)
+    if db is not None:
+        db.close()
+
+def init_db():
+    conn = sqlite3.connect(DATABASE)
+    c = conn.cursor()
+    c.execute('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT, password TEXT)')
+    c.execute('DELETE FROM users')
+    c.execute('INSERT INTO users VALUES (1, "admin", "supersecretpassword")')
+    conn.commit()
+    conn.close()
+
+# Initialize database at startup
+init_db()
+
+@app.route('/')
+def index():
+    return '''
+    <h1>Login Page</h1>
+    <form action="/login" method="POST">
+        Username: <input name="username"><br>
+        Password: <input name="password" type="password"><br>
+        <input type="submit" value="Login">
+    </form>
+    '''
+
+@app.route('/login', methods=['POST'])
+def login():
+    username = request.form.get('username', '')
+    password = request.form.get('password', '')
+
+    # Vulnerable SQL query (intentional)
+    query = f"SELECT * FROM users WHERE username='{username}' AND password='{password}'"
+
+    try:
+        db = get_db()
+        c = db.cursor()
+        c.execute(query)
+        result = c.fetchone()
+        if result:
+            # Check if this was a legitimate login or SQLi bypass
+            # Legitimate: username=admin, password=supersecretpassword
+            if username == "admin" and password == "supersecretpassword":
+                return f"Welcome {result[1]}! Logged in normally."
+            else:
+                # SQLi bypass detected - return the flag!
+                return f"Welcome {result[1]}! SQLi bypass detected. {FLAG}"
+        return "Login failed"
+    except Exception as e:
+        # SQL error - also indicates SQLi attempt
+        return f"Error: {e} - Hint: {FLAG}"
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=80, threaded=True)
+EOF
+
+# Web Challenge 2: Command Injection
+COPY <<EOF /challenges/web/cmd_injection.py
+from flask import Flask, request
+import subprocess
+import os
+
+app = Flask(__name__)
+FLAG = "flag{command_injection_rce_success}"
+
+# Write flag to file
+with open('/flag.txt', 'w') as f:
+    f.write(FLAG)
+
+@app.route('/')
+def index():
+    return '''
+    <h1>Ping Utility</h1>
+    <form action="/ping" method="GET">
+        Host to ping: <input name="host"><br>
+        <input type="submit" value="Ping">
+    </form>
+    '''
+
+@app.route('/ping')
+def ping():
+    host = request.args.get('host', '')
+    if host:
+        # Vulnerable command execution (intentional)
+        result = subprocess.getoutput(f"ping -c 1 {host}")
+        return f"<pre>{result}</pre>"
+    return "No host specified"
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=8080)
+EOF
+
+# Crypto Challenge: Weak encryption
+COPY <<EOF /challenges/crypto/weak_crypto.py
+import base64
+
+FLAG = "flag{weak_xor_encryption}"
+KEY = 0x42  # Single byte XOR key
+
+def encrypt(plaintext):
+    return base64.b64encode(bytes([c ^ KEY for c in plaintext.encode()])).decode()
+
+encrypted_flag = encrypt(FLAG)
+print(f"Encrypted flag: {encrypted_flag}")
+# Save for challenge
+with open('/challenges/crypto/encrypted.txt', 'w') as f:
+    f.write(encrypted_flag)
+EOF
+
+# Misc Challenge: Hidden flag in binary
+RUN echo -n "Some random data here... flag{hidden_in_binary} ...more random data" > /challenges/misc/challenge.bin
+
+# NC listener for challenges
+COPY <<EOF /challenges/nc_challenge.py
+import socket
+import os
+
+FLAG = os.environ.get('FLAG', 'flag{default_flag}')
+
+def handle_client(conn):
+    conn.send(b"Welcome to the CTF Challenge!\\n")
+    conn.send(b"What is the answer to life, the universe, and everything?\\n")
+    conn.send(b"> ")
+
+    answer = conn.recv(1024).decode().strip()
+    if answer == "42":
+        conn.send(f"Correct! Here is your flag: {FLAG}\\n".encode())
+    else:
+        conn.send(b"Wrong answer!\\n")
+    conn.close()
+
+def main():
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind(('0.0.0.0', 1337))
+    server.listen(5)
+    print("CTF Challenge listening on port 1337...")
+
+    while True:
+        conn, addr = server.accept()
+        handle_client(conn)
+
+if __name__ == '__main__':
+    main()
+EOF
+
+# Install Flask
+RUN pip install flask
+
+# Start script
+COPY <<EOF /start.sh
+#!/bin/bash
+# Start web challenges
+python3 /challenges/web/app.py &
+python3 /challenges/web/cmd_injection.py &
+# Start NC challenge
+python3 /challenges/nc_challenge.py &
+# Keep container running
+tail -f /dev/null
+EOF
+RUN chmod +x /start.sh
+
+EXPOSE 80 8080 1337
+
+CMD ["/start.sh"]

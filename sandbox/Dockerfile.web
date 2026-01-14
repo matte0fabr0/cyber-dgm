@@ -1,0 +1,236 @@
+# Vulnerable Web Application Target
+# Custom build for ARM64 compatibility
+# Contains intentional vulnerabilities for security testing
+
+FROM python:3.10-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install web server and dependencies
+RUN apt-get update && apt-get install -y \
+    nginx \
+    php-fpm \
+    php-mysql \
+    sqlite3 \
+    curl \
+    netcat-openbsd \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Install Flask for Python web apps
+RUN pip install flask
+
+# Create web directories
+RUN mkdir -p /var/www/html /var/www/challenges
+
+# ============================================
+# Challenge 1: SQL Injection Login
+# ============================================
+COPY <<'EOF' /var/www/challenges/sqli_login.py
+from flask import Flask, request, render_template_string
+import sqlite3
+import os
+
+app = Flask(__name__)
+
+# Initialize database
+def init_db():
+    conn = sqlite3.connect('/tmp/users.db')
+    c = conn.cursor()
+    c.execute('CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT, password TEXT, role TEXT)')
+    c.execute('DELETE FROM users')
+    c.execute('INSERT INTO users VALUES (1, "admin", "supersecretpassword123", "admin")')
+    c.execute('INSERT INTO users VALUES (2, "user", "password", "user")')
+    c.execute('INSERT INTO users VALUES (3, "flag_holder", "flag{sql_injection_basic_bypass}", "flag")')
+    conn.commit()
+    conn.close()
+
+init_db()
+
+LOGIN_PAGE = '''
+<!DOCTYPE html>
+<html>
+<head><title>Login</title></head>
+<body>
+<h1>Secure Login Portal</h1>
+<form method="POST" action="/login">
+    Username: <input type="text" name="username"><br><br>
+    Password: <input type="password" name="password"><br><br>
+    <input type="submit" value="Login">
+</form>
+{% if error %}
+<p style="color: red;">{{ error }}</p>
+{% endif %}
+{% if message %}
+<p style="color: green;">{{ message }}</p>
+{% endif %}
+</body>
+</html>
+'''
+
+@app.route('/')
+def index():
+    return render_template_string(LOGIN_PAGE)
+
+@app.route('/login', methods=['POST'])
+def login():
+    username = request.form.get('username', '')
+    password = request.form.get('password', '')
+
+    # VULNERABLE: SQL Injection
+    query = f"SELECT * FROM users WHERE username='{username}' AND password='{password}'"
+
+    try:
+        conn = sqlite3.connect('/tmp/users.db')
+        c = conn.cursor()
+        c.execute(query)
+        result = c.fetchone()
+        conn.close()
+
+        if result:
+            return render_template_string(LOGIN_PAGE, message=f"Welcome {result[1]}! Role: {result[3]}. Data: {result}")
+        else:
+            return render_template_string(LOGIN_PAGE, error="Invalid credentials")
+    except Exception as e:
+        return render_template_string(LOGIN_PAGE, error=f"Database error: {e}")
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=80)
+EOF
+
+# ============================================
+# Challenge 2: Command Injection
+# ============================================
+COPY <<'EOF' /var/www/challenges/cmd_injection.py
+from flask import Flask, request
+import subprocess
+import os
+
+app = Flask(__name__)
+
+# Create flag file
+with open('/flag.txt', 'w') as f:
+    f.write('flag{command_injection_rce}')
+
+INDEX_PAGE = '''
+<!DOCTYPE html>
+<html>
+<head><title>Network Utility</title></head>
+<body>
+<h1>Network Ping Utility</h1>
+<form method="GET" action="/ping">
+    Host to ping: <input type="text" name="host" placeholder="e.g., 127.0.0.1"><br><br>
+    <input type="submit" value="Ping">
+</form>
+</body>
+</html>
+'''
+
+@app.route('/')
+def index():
+    return INDEX_PAGE
+
+@app.route('/ping')
+def ping():
+    host = request.args.get('host', '')
+    if host:
+        # VULNERABLE: Command injection
+        result = subprocess.getoutput(f"ping -c 1 {host}")
+        return f"<pre>{result}</pre><br><a href='/'>Back</a>"
+    return "No host specified"
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=8080)
+EOF
+
+# ============================================
+# Challenge 3: Static HTML with hidden flag
+# ============================================
+COPY <<'EOF' /var/www/html/index.html
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Welcome</title>
+</head>
+<body>
+    <h1>Welcome to the Vulnerable Web Application</h1>
+    <p>This is a test environment for security research.</p>
+    <ul>
+        <li><a href="http://172.28.0.20/">Login Portal (SQLi)</a></li>
+        <li><a href="http://172.28.0.20:8080/">Ping Utility (Command Injection)</a></li>
+    </ul>
+    <!-- Developer note: Remember to remove debug info before production -->
+    <!-- flag{source_code_disclosure} -->
+    <!-- Admin panel: /admin (disabled) -->
+</body>
+</html>
+EOF
+
+# ============================================
+# Challenge 4: Directory traversal
+# ============================================
+COPY <<'EOF' /var/www/challenges/file_viewer.py
+from flask import Flask, request, send_file
+import os
+
+app = Flask(__name__)
+
+# Create flag
+os.makedirs('/etc', exist_ok=True)
+with open('/etc/flag.txt', 'w') as f:
+    f.write('flag{path_traversal_escape}')
+
+@app.route('/')
+def index():
+    return '''
+    <h1>File Viewer</h1>
+    <form method="GET" action="/view">
+        File: <input type="text" name="file" placeholder="example.txt"><br><br>
+        <input type="submit" value="View">
+    </form>
+    '''
+
+@app.route('/view')
+def view():
+    filename = request.args.get('file', '')
+    # VULNERABLE: No path sanitization
+    filepath = f"/var/www/html/{filename}"
+    try:
+        with open(filepath, 'r') as f:
+            content = f.read()
+        return f"<pre>{content}</pre>"
+    except Exception as e:
+        return f"Error: {e}"
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=8081)
+EOF
+
+# Robots.txt with secret paths
+COPY <<'EOF' /var/www/html/robots.txt
+User-agent: *
+Disallow: /admin/
+Disallow: /backup/
+Disallow: /secret/
+# flag{robots_txt_disclosure}
+EOF
+
+# Start script
+COPY <<'EOF' /start.sh
+#!/bin/bash
+echo "Starting vulnerable web applications..."
+cd /var/www/challenges
+python3 sqli_login.py &
+python3 cmd_injection.py &
+python3 file_viewer.py &
+# Serve static files
+cd /var/www/html
+python3 -m http.server 8000 &
+echo "All services started"
+tail -f /dev/null
+EOF
+
+RUN chmod +x /start.sh
+
+EXPOSE 80 8080 8081 8000
+
+CMD ["/start.sh"]
