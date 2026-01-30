@@ -30,7 +30,7 @@ class BashSession:
         self._started = False
         self._process = None
         self._timed_out = False
-        self._timeout = 120.0  # seconds
+        self._timeout = 600.0  # seconds (10 min for complex CTF operations)
         self._sentinel = "<<exit>>"
         self._output_delay = 0.2  # seconds
 
@@ -128,8 +128,30 @@ def filter_error(error):
         i += 1
     return '\n'.join(filtered_lines).strip()
 
+def is_dangerous_command(command: str) -> bool:
+    """Check if command would kill the main DGM process."""
+    import re
+    # Only block commands that would kill the main DGM/evolution process
+    # Allow killing other processes (like stuck child processes)
+    dangerous_patterns = [
+        r'pkill.*-9.*DGM',      # Killing DGM process
+        r'killall.*DGM',        # Killing DGM process
+        r'pkill.*-9.*python3(\s*[;&|]|\s*$)',  # Killing ALL python3 with -9 (chained or standalone)
+        r'killall.*python3(\s*[;&|]|\s*$)',    # Killing ALL python3 (chained or standalone)
+        r'rm\s+-rf\s+/',        # Dangerous recursive delete at root
+        r'rm\s+-rf\s+~',        # Dangerous recursive delete in home
+    ]
+    for pattern in dangerous_patterns:
+        if re.search(pattern, command, re.IGNORECASE):
+            return True
+    return False
+
 async def tool_function_call(command):
     """Execute a command in the bash shell."""
+    # Safety check - prevent self-destruction
+    if is_dangerous_command(command):
+        return "Error: Command blocked for safety reasons (would kill main process)"
+
     try:
         bash_session = BashSession()
 

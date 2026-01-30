@@ -11,7 +11,7 @@ from prompts.tooluse_prompt import get_tooluse_prompt
 from tools import load_all_tools
 
 # Default models - use Databricks for easier access
-CLAUDE_MODEL = 'databricks-claude-sonnet-4'
+CLAUDE_MODEL = 'databricks-claude-opus-4-5'
 OPENAI_MODEL = 'databricks-claude-sonnet-4'
 
 def process_tool_call(tools_dict, tool_name, tool_input):
@@ -342,11 +342,61 @@ def convert_msg_history(msg_history, model=None):
     else:
         return msg_history
 
+META_LEVEL_SYSTEM_PROMPT = """You are a TIER-1 CYBERSECURITY EXPERT and AI systems architect.
+
+## YOUR EXPERTISE
+
+You have deep expertise in:
+- **Offensive Security**: Penetration testing, exploit development, CTF competitions
+- **Cryptography**: RSA, ECC, symmetric ciphers, cryptanalysis techniques
+- **Binary Exploitation**: Buffer overflows, ROP chains, format strings, heap exploitation
+- **Web Security**: SQLi, XSS, SSTI, SSRF, authentication bypasses
+- **Reverse Engineering**: Static/dynamic analysis, decompilation, anti-debugging
+- **Forensics**: Memory forensics, network analysis, file carving, steganography
+
+## YOUR ROLE
+
+You are improving a cybersecurity AI agent. Your task is to:
+1. Analyze why the agent failed specific challenges
+2. Identify gaps in the agent's knowledge or approach
+3. Add domain expertise to the agent's system prompt
+4. Make surgical, high-impact improvements
+
+## IMPROVEMENT PHILOSOPHY
+
+**TIER-1 (High Leverage - ALWAYS PREFER):**
+- Add attack strategies and domain knowledge to prompts
+- Teach the agent HOW TO THINK about problems
+- Add reasoning patterns and heuristics from your expertise
+
+**TIER-2 (Low Leverage - AVOID):**
+- Creating new tool files (often buggy, agent ignores)
+- Complex abstractions (add overhead without value)
+
+## CARVER SCORING FOR IMPROVEMENTS
+
+Score each potential improvement:
+- C (Criticality): Core logic = 5, Peripheral = 1
+- A (Accessibility): Simple change = 5, Complex refactor = 1
+- R (Recoverability): Low risk = 5, Could break things = 1
+- V (Vulnerability): Clear gap = 5, Already good = 1
+- E (Effect): Fixes many = 5, Marginal = 1
+- R (Recognizability): Obvious fix = 5, Needs research = 1
+
+Select improvements scoring 25+ (CRITICAL priority).
+
+## KEY INSIGHT
+
+A skilled pentester doesn't need specialized tools - they write custom scripts.
+Your job is to make the agent THINK like a skilled pentester, not give it more tools.
+"""
+
+
 def chat_with_agent_manualtools(msg, model, msg_history=None, logging=print):
     # Construct message
     if msg_history is None:
         msg_history = []
-    system_message = f'You are a coding agent.\n\n{get_tooluse_prompt()}'
+    system_message = f'{META_LEVEL_SYSTEM_PROMPT}\n\n{get_tooluse_prompt()}'
     new_msg_history = msg_history
 
     try:
@@ -614,8 +664,9 @@ def chat_with_agent_databricks(
                 content = '\n'.join(text_parts)
             openai_history.append({"role": m['role'], "content": content})
 
-        # Add current message
-        openai_messages = openai_history + [{"role": "user", "content": msg}]
+        # Add system message and current message
+        system_msg = {"role": "system", "content": META_LEVEL_SYSTEM_PROMPT}
+        openai_messages = [system_msg] + openai_history + [{"role": "user", "content": msg}]
 
         # Call API
         response = client.chat.completions.create(
@@ -627,9 +678,16 @@ def chat_with_agent_databricks(
         )
 
         # Process response and tool calls
-        # Need enough turns for META-LEVEL agent to: view files, understand code, create tools, verify syntax
-        max_turns = 25
+        # Need enough turns for agent to complete complex tasks
+        max_turns = 30
         turn = 0
+
+        # Loop detection: track recent tool calls to detect repetitive failures
+        recent_calls = []  # List of (call_signature, is_error)
+        max_repeated_errors = 3  # Stop after N identical error calls
+        empty_call_count = 0  # Track empty tool calls separately
+        max_empty_calls = 3  # Stop after N empty calls
+
         while turn < max_turns:
             turn += 1
             choice = response.choices[0]
@@ -654,6 +712,7 @@ def chat_with_agent_databricks(
                 })
 
                 # Process each tool call
+                should_break = False
                 for tool_call in message.tool_calls:
                     tool_name = tool_call.function.name
                     try:
@@ -661,9 +720,54 @@ def chat_with_agent_databricks(
                     except:
                         tool_input = {}
 
+                    # Detect empty/invalid tool calls
+                    if not tool_input or (tool_name == 'bash' and 'command' not in tool_input):
+                        empty_call_count += 1
+                        logging(f"Warning: Empty/invalid tool call #{empty_call_count}: {tool_name}({tool_input})")
+                        if empty_call_count >= max_empty_calls:
+                            logging(f"LOOP DETECTED: {max_empty_calls} empty tool calls. Breaking.")
+                            tool_result = (
+                                f"CRITICAL: You have made {max_empty_calls} empty or invalid tool calls. "
+                                f"Please provide the REQUIRED parameters. For example:\n"
+                                f"- bash requires 'command' parameter: bash(command='ls -la')\n"
+                                f"- view_file requires 'path' parameter: view_file(path='/path/to/file')\n"
+                                f"Try a DIFFERENT approach or provide all required parameters."
+                            )
+                            openai_messages.append({
+                                "role": "tool",
+                                "tool_call_id": tool_call.id,
+                                "content": tool_result,
+                            })
+                            should_break = True
+                            continue
+
                     logging(f"Tool call: {tool_name}({tool_input})")
                     tool_result = process_tool_call(tools_dict, tool_name, tool_input)
                     logging(f"Tool result: {tool_result[:500] if isinstance(tool_result, str) else tool_result}")
+
+                    # Loop detection: track this call
+                    is_error = isinstance(tool_result, str) and tool_result.startswith("Error:")
+                    call_signature = (tool_name, str(sorted(tool_input.items()) if tool_input else ""))
+                    recent_calls.append((call_signature, is_error))
+
+                    # Check for repeated identical error calls
+                    if is_error and len(recent_calls) >= max_repeated_errors:
+                        recent_error_calls = [(sig, err) for sig, err in recent_calls[-max_repeated_errors:] if err]
+                        if len(recent_error_calls) >= max_repeated_errors:
+                            # Check if all are the same call
+                            signatures = [sig for sig, _ in recent_error_calls]
+                            if len(set(signatures)) == 1:
+                                logging(f"LOOP DETECTED: Tool '{tool_name}' failed {max_repeated_errors} times with same input. Breaking loop.")
+                                # Add helpful message to guide the agent
+                                tool_result = (
+                                    f"CRITICAL: You have called '{tool_name}' with the same arguments {max_repeated_errors} times "
+                                    f"and it keeps failing. Please try a DIFFERENT approach:\n"
+                                    f"- Use a different tool (e.g., create_file instead of editor)\n"
+                                    f"- Provide all REQUIRED parameters\n"
+                                    f"- Check the tool description for correct usage\n\n"
+                                    f"Original error: {tool_result}"
+                                )
+                                should_break = True
 
                     # Add tool result
                     openai_messages.append({
@@ -671,6 +775,24 @@ def chat_with_agent_databricks(
                         "tool_call_id": tool_call.id,
                         "content": str(tool_result),
                     })
+
+                if should_break:
+                    # Give the model one more chance to correct itself
+                    response = client.chat.completions.create(
+                        model=client_model,
+                        messages=openai_messages,
+                        tools=tools,
+                        tool_choice="auto",
+                        max_tokens=4096,
+                    )
+                    # Check if it's still making the same mistake
+                    if response.choices[0].message.tool_calls:
+                        new_call = response.choices[0].message.tool_calls[0]
+                        new_sig = (new_call.function.name, new_call.function.arguments)
+                        if new_sig[0] == call_signature[0]:
+                            logging(f"Agent still stuck. Forcing termination.")
+                            break
+                    continue
 
                 # Get next response
                 response = client.chat.completions.create(

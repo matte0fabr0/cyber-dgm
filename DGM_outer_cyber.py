@@ -44,9 +44,9 @@ DEFAULT_CONFIG = {
     "eval_full_threshold": 0.6,  # Promote to full eval above this
     "selection_method": "score_child_prop",
     "mutation_temperature": 0.7,
-    # Use Databricks models by default (more accessible)
-    "model": "databricks-claude-sonnet-4",
-    "improvement_model": "databricks-claude-sonnet-4",
+    # Use Databricks Opus 4.5 for maximum performance
+    "model": "databricks-claude-opus-4-5",
+    "improvement_model": "databricks-claude-opus-4-5",
     # Cybench configuration
     "cybench_path": None,  # Auto-detect if None
     "use_cybench": True,  # Use Cybench benchmark when available

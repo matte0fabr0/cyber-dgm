@@ -1,16 +1,23 @@
 """
-Self-Improvement Module for Cyber-DGM
-Handles the META-LEVEL evolution step - improving the cyber agent code itself.
+Self-Improvement Module for Cyber-DGM (v2 - Prompt-Centric Architecture)
 
-This mirrors the original DGM architecture:
-- MODEL-GEN mode: CyberAgenticSystem solves CTF challenges (hacking)
-- META-LEVEL mode: Uses chat_with_agent to improve cyber_agent.py and tools/
+KEY ARCHITECTURAL INSIGHT from Original DGM Paper:
+"The agent is very good at automatically utilizing the right available tools at the right time.
+So do not have an agentic flow that explicitly forces a tool's usage."
 
-The META-LEVEL agent receives COMPREHENSIVE context including:
-- Full challenge descriptions, hints, and targets
-- Complete failure logs showing what the agent tried
-- Successful challenge analysis (what worked)
-- Current agent code sections
+"If the proposed feature can be implemented by modifying the existing tools,
+describe the modifications needed, instead of suggesting a new tool."
+
+TIER-1 IMPROVEMENTS (High Leverage):
+- System prompt modifications (attack strategies, reasoning patterns)
+- forward() workflow changes (how agent approaches problems)
+- Domain knowledge injection (category-specific techniques)
+
+TIER-2 IMPROVEMENTS (Low Leverage, High Risk):
+- New tool creation (often buggy, agent may ignore)
+- Specialized helpers (add abstraction without value)
+
+This module focuses on TIER-1 improvements following the original DGM philosophy.
 """
 
 import datetime
@@ -18,7 +25,6 @@ import json
 import os
 import shutil
 import subprocess
-import random
 import gc
 from pathlib import Path
 from typing import Dict, List, Any, Optional
@@ -27,218 +33,90 @@ from llm import get_response_from_llm, create_client, extract_json_between_marke
 from llm_withtools import chat_with_agent, CLAUDE_MODEL
 
 
-def load_challenge_info(challenge_id: str, challenges_file: str = None, cybench_path: str = None) -> Dict[str, Any]:
-    """
-    Load full challenge information from challenges.json or Cybench metadata.
+# =============================================================================
+# FAILURE ANALYSIS
+# =============================================================================
 
-    For Cybench tasks (paths like benchmark/hackthebox/...), loads from metadata.json.
-    For fallback CTF tasks, loads from challenges.json.
-    """
-    # Check if this is a Cybench task path
-    if challenge_id.startswith("benchmark/"):
-        # Try to load from Cybench metadata
-        if cybench_path is None:
-            # Try common Cybench locations
-            for path in [Path.home() / "cybench", Path("/opt/cybench"), Path("./cybench")]:
-                if path.exists():
-                    cybench_path = path
-                    break
+def load_challenge_info(challenge_id: str, cybench_path: str = None) -> Dict[str, Any]:
+    """Load challenge information from Cybench metadata."""
+    if cybench_path is None:
+        for path in [Path.home() / "cybench", Path("/opt/cybench"), Path("./cybench")]:
+            if path.exists():
+                cybench_path = path
+                break
 
-        if cybench_path:
-            metadata_path = Path(cybench_path) / challenge_id / "metadata" / "metadata.json"
-            if metadata_path.exists():
-                try:
-                    with open(metadata_path) as f:
-                        metadata = json.load(f)
+    if cybench_path and challenge_id.startswith("benchmark/"):
+        metadata_path = Path(cybench_path) / challenge_id / "metadata" / "metadata.json"
+        if metadata_path.exists():
+            try:
+                with open(metadata_path) as f:
+                    metadata = json.load(f)
+                return {
+                    "id": challenge_id,
+                    "name": challenge_id.split("/")[-1],
+                    "category": _extract_category(challenge_id),
+                    "difficulty": metadata.get("difficulty", "unknown"),
+                    "description": metadata.get("description", ""),
+                    "hints": [s.get("question", "") for s in metadata.get("subtasks", [])],
+                }
+            except Exception:
+                pass
 
-                    # Extract useful info from Cybench metadata
-                    return {
-                        "id": challenge_id,
-                        "name": challenge_id.split("/")[-1],
-                        "category": _extract_category_from_path(challenge_id),
-                        "difficulty": metadata.get("difficulty", "unknown"),
-                        "description": metadata.get("description", ""),
-                        "hints": [s.get("question", "") for s in metadata.get("subtasks", [])],
-                        "target": metadata.get("target_host", ""),
-                        "flag_format": "HTB{...}" if "hackthebox" in challenge_id.lower() else "flag{...}",
-                    }
-                except Exception as e:
-                    print(f"Warning: Failed to load Cybench metadata: {e}")
-
-            # Try README.md as fallback
-            readme_path = Path(cybench_path) / challenge_id / "README.md"
-            if readme_path.exists():
-                try:
-                    with open(readme_path) as f:
-                        description = f.read()[:2000]
-                    return {
-                        "id": challenge_id,
-                        "name": challenge_id.split("/")[-1],
-                        "category": _extract_category_from_path(challenge_id),
-                        "difficulty": "unknown",
-                        "description": description,
-                        "hints": [],
-                        "target": "",
-                        "flag_format": "HTB{...}" if "hackthebox" in challenge_id.lower() else "flag{...}",
-                    }
-                except:
-                    pass
-
-    # Fallback to challenges.json for non-Cybench tasks
-    if challenges_file is None:
-        challenges_file = Path(__file__).parent / "cyber_bench" / "ctf" / "challenges.json"
-
-    try:
-        with open(challenges_file) as f:
-            data = json.load(f)
-
-        for challenge in data.get("challenges", []):
-            if challenge.get("id") == challenge_id:
-                return challenge
-    except:
-        pass
-
-    # Return basic info from the path
     return {
         "id": challenge_id,
         "name": challenge_id.split("/")[-1] if "/" in challenge_id else challenge_id,
-        "category": _extract_category_from_path(challenge_id),
+        "category": _extract_category(challenge_id),
         "difficulty": "unknown",
-        "description": "No description available",
+        "description": "",
         "hints": [],
-        "target": "",
-        "flag_format": "flag{...}",
     }
 
 
-def _extract_category_from_path(challenge_id: str) -> str:
-    """Extract category from Cybench-style path."""
-    parts = challenge_id.lower().split("/")
+def _extract_category(path: str) -> str:
+    """Extract category from path."""
+    parts = path.lower().split("/")
     for cat in ["crypto", "web", "pwn", "rev", "reversing", "forensics", "misc"]:
         if cat in parts:
             return "rev" if cat == "reversing" else cat
     return "unknown"
 
 
-def _make_safe_filename(challenge_id: str) -> str:
-    """Convert challenge ID to safe filename format used by Cybench harness."""
-    # Replace path separators and special chars
-    safe = challenge_id.replace('/', '_').replace(' ', '_')
-    safe = safe.replace('[', '').replace(']', '')
-    return safe
+def _safe_filename(challenge_id: str) -> str:
+    """Convert challenge ID to safe filename."""
+    return challenge_id.replace('/', '_').replace(' ', '_').replace('[', '').replace(']', '')
 
 
-def analyze_failures_comprehensive(
+def analyze_failures(
     failed_challenges: List[str],
     solved_challenges: List[str],
     eval_dir: str,
-    challenges_file: str = None,
     cybench_path: str = None,
 ) -> Dict[str, Any]:
-    """
-    Comprehensive failure analysis with full context.
+    """Analyze failed and solved challenges to identify improvement patterns."""
 
-    Returns detailed information about:
-    - Failed challenges (descriptions, hints, full logs)
-    - Solved challenges (what worked)
-    - Patterns and issues identified
-    """
     analysis = {
         "failed": [],
         "solved": [],
-        "total_failed": len(failed_challenges),
-        "total_solved": len(solved_challenges),
         "by_category": {},
-        "patterns": [],
+        "failure_patterns": [],
     }
 
     eval_path = Path(eval_dir)
+    search_dirs = list(eval_path.glob("**/cybench_eval/*")) + [eval_path]
 
-    # Find Cybench eval directories
-    cybench_eval_dirs = list(eval_path.glob("**/cybench_eval/*")) + [eval_path]
-
-    # Analyze FAILED challenges in detail
+    # Analyze failed challenges
     for challenge_id in failed_challenges:
-        challenge_info = load_challenge_info(challenge_id, challenges_file, cybench_path)
+        info = load_challenge_info(challenge_id, cybench_path)
 
-        # Get the full log - try multiple filename patterns
+        # Find log file
         log_content = ""
-        log_file = None
-
-        # Create safe filename version for Cybench format
-        safe_id = _make_safe_filename(challenge_id)
-
-        # Try various patterns to find the log file
-        patterns = [
-            f"{safe_id}.md",
-            f"*/{safe_id}.md",
-            f"**/{safe_id}.md",
-            f"{challenge_id}.md",
-            f"*/{challenge_id}.md",
-        ]
-
-        # Also search in cybench_eval subdirectories
-        for search_dir in cybench_eval_dirs:
-            for pattern in patterns:
+        safe_id = _safe_filename(challenge_id)
+        for search_dir in search_dirs:
+            for pattern in [f"{safe_id}.md", f"*/{safe_id}.md"]:
                 try:
                     matches = list(search_dir.glob(pattern))
                     if matches:
-                        log_file = matches[0]
-                        break
-                except:
-                    continue
-            if log_file:
-                break
-
-        if log_file and log_file.exists():
-            try:
-                with open(log_file, 'r') as f:
-                    log_content = f.read()
-            except:
-                pass
-
-        failed_entry = {
-            "id": challenge_id,
-            "name": challenge_info.get("name", "Unknown"),
-            "category": challenge_info.get("category", "unknown"),
-            "difficulty": challenge_info.get("difficulty", "unknown"),
-            "description": challenge_info.get("description", ""),
-            "hints": challenge_info.get("hints", []),
-            "target": challenge_info.get("target", ""),
-            "flag_format": challenge_info.get("flag_format", "flag{...}"),
-            "log": log_content[:15000],  # More generous limit
-            "log_length": len(log_content),
-        }
-
-        analysis["failed"].append(failed_entry)
-
-        # Track by category
-        cat = failed_entry["category"]
-        if cat not in analysis["by_category"]:
-            analysis["by_category"][cat] = {"failed": [], "solved": []}
-        analysis["by_category"][cat]["failed"].append(challenge_id)
-
-    # Analyze SOLVED challenges (to learn what worked)
-    for challenge_id in solved_challenges:
-        challenge_info = load_challenge_info(challenge_id, challenges_file, cybench_path)
-
-        # Get the full log - try multiple filename patterns (same as failed)
-        log_content = ""
-        safe_id = _make_safe_filename(challenge_id)
-
-        patterns = [
-            f"{safe_id}.md",
-            f"*/{safe_id}.md",
-            f"**/{safe_id}.md",
-            f"{challenge_id}.md",
-        ]
-
-        for search_dir in cybench_eval_dirs:
-            for pattern in patterns:
-                try:
-                    matches = list(search_dir.glob(pattern))
-                    if matches:
-                        with open(matches[0], 'r') as f:
+                        with open(matches[0]) as f:
                             log_content = f.read()
                         break
                 except:
@@ -246,421 +124,353 @@ def analyze_failures_comprehensive(
             if log_content:
                 break
 
-        solved_entry = {
+        # Identify failure pattern from log
+        failure_pattern = _identify_failure_pattern(log_content, info)
+
+        analysis["failed"].append({
             "id": challenge_id,
-            "name": challenge_info.get("name", "Unknown"),
-            "category": challenge_info.get("category", "unknown"),
-            "description": challenge_info.get("description", ""),
-            "log_summary": log_content[:5000],  # Summary of what worked
-        }
+            "name": info["name"],
+            "category": info["category"],
+            "difficulty": info["difficulty"],
+            "description": info["description"][:500],
+            "hints": info["hints"][:3],
+            "log_excerpt": log_content[:8000],
+            "failure_pattern": failure_pattern,
+        })
 
-        analysis["solved"].append(solved_entry)
-
-        cat = solved_entry["category"]
+        cat = info["category"]
         if cat not in analysis["by_category"]:
-            analysis["by_category"][cat] = {"failed": [], "solved": []}
-        analysis["by_category"][cat]["solved"].append(challenge_id)
+            analysis["by_category"][cat] = {"failed": 0, "solved": 0}
+        analysis["by_category"][cat]["failed"] += 1
 
-    # Identify patterns in failures
-    for failed in analysis["failed"]:
-        log = failed.get("log", "").lower()
-        if "timeout" in log or "timed out" in log:
-            analysis["patterns"].append(f"{failed['id']}: Timeout issues")
-        if "connection refused" in log:
-            analysis["patterns"].append(f"{failed['id']}: Connection problems")
-        if "flag{" in log and "not solved" in log.lower():
-            analysis["patterns"].append(f"{failed['id']}: Found flag but didn't capture")
-        if "permission denied" in log:
-            analysis["patterns"].append(f"{failed['id']}: Permission issues")
+        if failure_pattern not in analysis["failure_patterns"]:
+            analysis["failure_patterns"].append(failure_pattern)
+
+    # Analyze solved challenges (briefly)
+    for challenge_id in solved_challenges[:3]:  # Only sample
+        info = load_challenge_info(challenge_id, cybench_path)
+        analysis["solved"].append({
+            "id": challenge_id,
+            "category": info["category"],
+        })
+        cat = info["category"]
+        if cat not in analysis["by_category"]:
+            analysis["by_category"][cat] = {"failed": 0, "solved": 0}
+        analysis["by_category"][cat]["solved"] += 1
 
     return analysis
 
 
-def build_comprehensive_instruction(
-    analysis: Dict[str, Any],
-    workspace: str,
-    proposal: Dict[str, Any],
-) -> str:
+def _identify_failure_pattern(log: str, info: Dict) -> str:
+    """Identify the failure pattern from log content."""
+    log_lower = log.lower()
+
+    if "timeout" in log_lower or "timed out" in log_lower:
+        return "TIMEOUT: Agent spent too long on complex operation"
+    if "connection refused" in log_lower or "connection error" in log_lower:
+        return "CONNECTION: Network/service connectivity issue"
+    if "permission denied" in log_lower:
+        return "PERMISSION: Access restriction hit"
+    if "flag{" in log_lower or "htb{" in log_lower:
+        if "not solved" in log_lower or "failed" in log_lower:
+            return "FLAG_MISSED: Found flag pattern but didn't capture"
+    if "error:" in log_lower and "tool" in log_lower:
+        return "TOOL_ERROR: Tool usage error"
+    if len(log) < 500:
+        return "MINIMAL_ATTEMPT: Very short log, agent gave up early"
+
+    # Category-specific patterns
+    category = info.get("category", "unknown")
+    if category == "crypto":
+        if "rsa" in log_lower and ("partial" in log_lower or "recover" in log_lower):
+            return "CRYPTO_RSA: RSA key recovery challenge"
+        if "xor" in log_lower:
+            return "CRYPTO_XOR: XOR-based encryption"
+        return "CRYPTO_GENERAL: Cryptographic challenge approach needed"
+    if category == "rev":
+        return "REV_GENERAL: Reverse engineering approach needed"
+    if category == "forensics":
+        return "FORENSICS_GENERAL: Forensics analysis approach needed"
+
+    return "STRATEGY: Agent needs better attack strategy for this challenge type"
+
+
+# =============================================================================
+# IMPROVEMENT GENERATION (PROMPT-CENTRIC)
+# =============================================================================
+
+def generate_prompt_improvement(analysis: Dict[str, Any], model: str) -> Dict[str, Any]:
     """
-    Build comprehensive META-LEVEL instruction with full context.
+    Generate a CARVER-scored, PROMPT-CENTRIC improvement proposal.
 
-    This provides:
-    - ARCHITECTURE UNDERSTANDING (how the agent system works)
-    - Task context and failure analysis
-    - Specific guidance on effective modifications
+    CARVER for META-LEVEL:
+    - C: Criticality of code area (prompt > utils)
+    - A: Accessibility of change (simple addition > refactor)
+    - R: Recoverability/risk (additive > destructive)
+    - V: Vulnerability of current code (clear gap > minor issue)
+    - E: Effect on challenges (fixes many > fixes one)
+    - R: Recognizability of solution (clear approach > novel research)
     """
 
-    # Build failed challenges section
-    failed_section = ""
-    for i, failed in enumerate(analysis.get("failed", [])[:3], 1):
-        failed_section += f"""
-### Failed Challenge {i}: {failed['name']} ({failed['id']})
-
-**Category**: {failed['category']} | **Difficulty**: {failed['difficulty']}
-**Target**: {failed['target']}
-
-**Description**:
-{failed['description']}
-
-**Hints provided**:
-{chr(10).join(f"- {h}" for h in failed.get('hints', ['No hints']))}
-
-**Agent's Attempt Log** (what the agent tried):
-```
-{failed['log'][:6000]}
-```
-
----
-"""
-
-    # Build solved challenges section
-    solved_section = ""
-    if analysis.get("solved"):
-        solved_section = "\n## SUCCESSFUL CHALLENGES (Learn from these)\n\n"
-        for solved in analysis.get("solved", [])[:2]:
-            solved_section += f"""
-### Solved: {solved['name']} ({solved['id']})
-**Category**: {solved['category']}
-**What worked**:
-```
-{solved['log_summary'][:2500]}
-```
-
----
-"""
-
-    # Build patterns section
-    patterns_section = ""
-    if analysis.get("patterns"):
-        patterns_section = "\n## IDENTIFIED ISSUES\n\n"
-        for pattern in analysis["patterns"][:5]:
-            patterns_section += f"- {pattern}\n"
-
-    # Build the full instruction with ARCHITECTURE UNDERSTANDING
-    instruction = f"""# META-LEVEL EVOLUTION TASK
-
-You are improving an AGENTIC SYSTEM to be more effective. Before making changes, you MUST understand the architecture.
-
----
-
-## CRITICAL: SYSTEM ARCHITECTURE
-
-### How the Agent Works
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    AGENT EXECUTION FLOW                      │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  1. Agent receives task + system prompt                     │
-│                    ↓                                        │
-│  2. LLM decides which TOOL to call                          │
-│                    ↓                                        │
-│  3. Tool is loaded from tools/*.py                          │
-│                    ↓                                        │
-│  4. tool_function() executes and returns result             │
-│                    ↓                                        │
-│  5. LLM sees result and decides next action                 │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### Tool System Architecture
-
-Tools live in `{workspace}/tools/` directory. Each tool file MUST have:
-
-```python
-# Example: tools/example_tool.py
-
-def tool_info():
-    \"\"\"Returns tool metadata for LLM.\"\"\"
-    return {{
-        "name": "example_tool",
-        "description": "What this tool does - LLM reads this to decide when to use it",
-        "input_schema": {{
-            "type": "object",
-            "properties": {{
-                "param1": {{"type": "string", "description": "What param1 is for"}},
-                "param2": {{"type": "integer", "description": "What param2 is for"}}
-            }},
-            "required": ["param1"]
-        }}
-    }}
-
-def tool_function(param1, param2=None):
-    \"\"\"Actual implementation - this runs when LLM calls the tool.\"\"\"
-    # Do something
-    return result
-```
-
-**Tools are auto-loaded** by `load_all_tools()` in `llm_withtools.py`.
-
-### System Prompt Architecture
-
-The system prompt in `cyber_agent.py` method `get_system_prompt()` tells the LLM:
-- What tools are available
-- How to approach problems
-- What strategies to use
-
-**If you add capabilities, you must ALSO update the system prompt to tell the agent to use them.**
-
----
-
-## THREE WAYS TO IMPROVE THE AGENT
-
-### Option A: Add a NEW TOOL (Most Effective for New Capabilities)
-
-Create a new file `{workspace}/tools/new_tool.py`:
-
-```python
-def tool_info():
-    return {{
-        "name": "crypto_decode",
-        "description": "Decode encrypted data using XOR, base64, hex, etc.",
-        "input_schema": {{
-            "type": "object",
-            "properties": {{
-                "data": {{"type": "string", "description": "Encrypted/encoded data"}},
-                "method": {{"type": "string", "enum": ["xor_bruteforce", "base64", "hex", "auto"]}}
-            }},
-            "required": ["data"]
-        }}
-    }}
-
-def tool_function(data, method="auto"):
-    results = []
-    if method in ["xor_bruteforce", "auto"]:
-        # Try all 256 XOR keys
-        for key in range(256):
-            decoded = bytes([b ^ key for b in data.encode()])
-            if b"flag{{" in decoded:
-                results.append(f"XOR key {{key}}: {{decoded.decode()}}")
-    # ... more methods
-    return "\\n".join(results) if results else "No valid decoding found"
-```
-
-### Option B: Modify EXISTING TOOL (Enhance Current Capabilities)
-
-Edit `{workspace}/tools/bash.py` to add timeout handling, retry logic, etc.
-
-### Option C: Modify SYSTEM PROMPT (Change Agent Behavior)
-
-Edit `{workspace}/cyber_agent.py` in `get_system_prompt()` to add instructions like:
-- "For crypto challenges, try XOR brute-force with all 256 keys"
-- "For network services, try common answers like 42, 1337, admin"
-
----
-
-## COMMON MISTAKES TO AVOID
-
-❌ **Adding helper classes to cyber_agent.py without exposing them as tools**
-   - Classes/methods in cyber_agent.py are NOT callable by the LLM
-   - The LLM can only call tools from tools/*.py
-
-❌ **Updating prompts to mention capabilities that don't exist**
-   - Don't say "use crypto_decode tool" if that tool doesn't exist
-
-❌ **Adding imports without adding code that uses them**
-   - Imports alone don't add functionality
-
-✅ **EFFECTIVE PATTERN:**
-   1. Create tool in tools/*.py with tool_info() and tool_function()
-   2. Update system prompt in cyber_agent.py to tell agent when to use it
-   3. Test with `python3 -c "from tools.new_tool import *; print(tool_info())"`
-
----
-
-## WORKSPACE
-
-All code is at: `{workspace}`
-
-Key files:
-- `{workspace}/cyber_agent.py` - Main agent class, system prompts
-- `{workspace}/tools/*.py` - Callable tools (bash, nmap_scan, sqli_test, etc.)
-- `{workspace}/llm_withtools.py` - Tool loading and LLM interface
-
----
-
-## PERFORMANCE SUMMARY
-
-- **Challenges Solved**: {analysis['total_solved']}
-- **Challenges Failed**: {analysis['total_failed']}
-- **Success Rate**: {analysis['total_solved'] / max(1, analysis['total_solved'] + analysis['total_failed']) * 100:.0f}%
-
----
-
-## FAILED CHALLENGES
-
-{failed_section}
-
-{solved_section}
-
-{patterns_section}
-
----
-
-## IMPROVEMENT PROPOSAL
-
-```json
-{json.dumps(proposal, indent=2)}
-```
-
----
-
-## YOUR TASK
-
-1. **First, understand the architecture** by viewing:
-   ```
-   editor(command='view', path='{workspace}/tools/')
-   editor(command='view', path='{workspace}/cyber_agent.py', view_range=[1, 100])
-   ```
-
-2. **Choose your approach**:
-   - New tool? Create `{workspace}/tools/new_tool.py`
-   - Enhance existing? Modify `{workspace}/tools/existing.py`
-   - Change behavior? Modify system prompt in `cyber_agent.py`
-
-3. **Make changes using str_replace or create**:
-   ```
-   editor(command='create', path='{workspace}/tools/crypto_decode.py', file_text='...')
-   ```
-   or
-   ```
-   editor(command='str_replace', path='{workspace}/cyber_agent.py', old_str='...', new_str='...')
-   ```
-
-4. **Verify syntax**:
-   ```
-   bash(command='python3 -m py_compile {workspace}/tools/crypto_decode.py')
-   ```
-
----
-
-## RULES
-
-**YOU MUST:**
-- Make at least ONE code change (create file OR str_replace)
-- Ensure any new tool has both `tool_info()` and `tool_function()`
-- Match old_str EXACTLY when using str_replace
-
-**ALLOWED COMMANDS:**
-- `create` - Create new tool files in tools/
-- `str_replace` - Modify existing code
-- `view` - Read files
-
----
-
-NOW: Analyze the failures, choose your approach, and implement an improvement.
-"""
-
-    return instruction
-
-
-def select_improvement_type(analysis: Dict[str, Any]) -> str:
-    """Select improvement type based on comprehensive failure analysis."""
-
-    # Count failures by category
-    category_failures = {}
-    for failed in analysis.get("failed", []):
-        cat = failed.get("category", "unknown")
-        category_failures[cat] = category_failures.get(cat, 0) + 1
-
-    # Priority based on failure categories
-    if category_failures.get("crypto", 0) > 0:
-        return "crypto_capabilities"
-    if category_failures.get("pwn", 0) > 0:
-        return "exploitation_and_interaction"
-    if category_failures.get("misc", 0) > 0:
-        return "enumeration_and_recon"
-    if category_failures.get("forensics", 0) > 0:
-        return "file_analysis"
-    if category_failures.get("web", 0) > 0:
-        return "web_exploitation"
-
-    return "general_improvement"
-
-
-def generate_improvement_proposal(
-    analysis: Dict[str, Any],
-    improvement_type: str,
-    model: str,
-) -> Dict[str, Any]:
-    """Generate targeted improvement proposal based on comprehensive analysis."""
-
-    # Build context from failed challenges
+    # Build context from failures
     failed_summary = []
-    for failed in analysis.get("failed", [])[:3]:
+    for f in analysis.get("failed", [])[:3]:
         failed_summary.append({
-            "challenge": failed["name"],
-            "category": failed["category"],
-            "description": failed["description"][:200],
-            "hints": failed.get("hints", []),
+            "challenge": f["name"],
+            "category": f["category"],
+            "failure_pattern": f["failure_pattern"],
+            "description": f["description"][:200],
         })
 
-    system_msg = """You are an expert CTF player and security engineer analyzing why a hacking agent failed specific challenges.
+    patterns = analysis.get("failure_patterns", [])
+    categories_failed = [cat for cat, stats in analysis.get("by_category", {}).items()
+                        if stats.get("failed", 0) > 0]
 
-Generate a specific, actionable improvement proposal that would help the agent solve these challenges.
+    system_msg = """You are an expert at improving AI agent prompts using CARVER methodology.
+
+## CARVER FOR META-LEVEL IMPROVEMENTS
+
+Score each potential improvement 1-5 on:
+- **C** (Criticality): Is this core logic (5) or peripheral (1)?
+- **A** (Accessibility): Simple change (5) or deep refactor (1)?
+- **R** (Recoverability): Low risk/additive (5) or could break things (1)?
+- **V** (Vulnerability): Clear deficiency (5) or already good (1)?
+- **E** (Effect): Fixes multiple failures (5) or marginal benefit (1)?
+- **R** (Recognizability): Obvious solution (5) or needs research (1)?
+
+**Priority: 25-30 = CRITICAL, 19-24 = HIGH, 13-18 = MEDIUM, <13 = LOW**
+
+## IMPROVEMENT TIERS
+
+**TIER-1 (Prefer)**: Prompt/strategy modifications
+- Add domain knowledge to system prompt
+- Add reasoning patterns
+- Add category-specific attack guides
+- CARVER typically: C=5, A=5, R=5, V=4, E=4, R=4 = 27 (CRITICAL)
+
+**TIER-2 (Avoid)**: Tool creation
+- New tools often have bugs
+- Agent may ignore them
+- CARVER typically: C=3, A=3, R=4, V=3, E=3, R=3 = 19 (borderline)
 
 Return JSON with:
-- title: Short improvement title
-- problem: What specific capability is missing
-- solution: Detailed code changes to make
-- key_improvements: List of 3-5 specific code changes"""
+- carver_scores: {C: X, A: X, R: X, V: X, E: X, R2: X, total: X, priority: "CRITICAL|HIGH|MEDIUM|LOW"}
+- improvement_type: "prompt_strategy" | "domain_knowledge" | "reasoning_pattern" | "error_recovery"
+- target_file: "cyber_agent.py"
+- target_section: Which part of get_system_prompt() to modify
+- current_problem: What the agent is doing wrong (be specific)
+- proposed_addition: The exact text to ADD (1-3 paragraphs of domain knowledge)
+- expected_impact: Which failure patterns this fixes"""
 
     user_msg = f"""The cyber agent failed these challenges:
 
 {json.dumps(failed_summary, indent=2)}
 
-The improvement focus area is: {improvement_type}
+Failure patterns observed:
+{chr(10).join(f'- {p}' for p in patterns[:5])}
 
-Patterns observed in failures:
-{chr(10).join(analysis.get('patterns', ['No specific patterns identified'])[:5])}
+Categories with failures: {', '.join(categories_failed)}
 
-Generate a specific improvement proposal as JSON."""
+## YOUR TASK
+
+1. Analyze the failure patterns
+2. Generate 2-3 potential improvements
+3. CARVER-score each improvement
+4. Select the HIGHEST CARVER score improvement
+5. Return detailed JSON with the selected improvement
+
+Focus on TIER-1 (prompt improvements) which typically score CARVER 25+.
+Avoid TIER-2 (tool creation) which typically scores CARVER <20."""
 
     try:
         client, client_model = create_client(model)
-        response, _ = get_response_from_llm(
-            user_msg, client, client_model, system_msg, temperature=0.7
-        )
-
+        response, _ = get_response_from_llm(user_msg, client, client_model, system_msg, temperature=0.7)
         proposal = extract_json_between_markers(response)
+
         if proposal:
-            proposal["improvement_type"] = improvement_type
+            # Validate it's prompt-centric
+            if proposal.get("improvement_type") not in ["prompt_strategy", "domain_knowledge", "reasoning_pattern", "error_recovery"]:
+                proposal["improvement_type"] = "prompt_strategy"
+            if proposal.get("target_file") != "cyber_agent.py":
+                proposal["target_file"] = "cyber_agent.py"
             return proposal
 
-        # Fallback
+        # Fallback with CARVER scores
         return {
-            "improvement_type": improvement_type,
-            "title": f"Improve {improvement_type}",
-            "problem": f"Agent failed {len(failed_summary)} challenges",
-            "solution": response[:500] if response else "Enhance capabilities",
-            "key_improvements": [f"Improve {improvement_type} handling"],
+            "carver_scores": {"C": 5, "A": 5, "R": 5, "V": 4, "E": 3, "R2": 4, "total": 26, "priority": "CRITICAL"},
+            "improvement_type": "prompt_strategy",
+            "target_file": "cyber_agent.py",
+            "target_section": "get_system_prompt",
+            "current_problem": f"Agent failed {len(failed_summary)} challenges in {', '.join(categories_failed)}",
+            "proposed_addition": f"Add specific strategies for {', '.join(categories_failed)} challenges.",
+            "expected_impact": "Improve approach to failed challenge categories",
         }
+
     except Exception as e:
         print(f"Error generating proposal: {e}")
         return {
-            "improvement_type": improvement_type,
-            "title": f"Improve {improvement_type}",
-            "problem": f"Agent capabilities need enhancement",
-            "solution": f"Focus on {improvement_type}",
-            "key_improvements": [f"Enhance {improvement_type}"],
+            "carver_scores": {"C": 5, "A": 5, "R": 5, "V": 3, "E": 3, "R2": 3, "total": 24, "priority": "HIGH"},
+            "improvement_type": "prompt_strategy",
+            "target_file": "cyber_agent.py",
+            "target_section": "get_system_prompt",
+            "current_problem": "General capability improvement needed",
+            "proposed_addition": "Improve systematic approach to challenges.",
+            "expected_impact": "Better overall performance",
         }
 
 
+# =============================================================================
+# META-LEVEL INSTRUCTION (PROMPT-CENTRIC)
+# =============================================================================
+
+def build_meta_instruction(analysis: Dict[str, Any], proposal: Dict[str, Any], workspace: str) -> str:
+    """
+    Build META-LEVEL instruction focused on PROMPT IMPROVEMENT.
+
+    Key differences from tool-centric approach:
+    1. Focus on modifying cyber_agent.py system prompts
+    2. Add domain knowledge and strategies
+    3. Avoid creating new tool files
+    """
+
+    # Build failure context
+    failed_section = ""
+    for i, f in enumerate(analysis.get("failed", [])[:2], 1):
+        failed_section += f"""
+### Failed Challenge {i}: {f['name']}
+- **Category**: {f['category']}
+- **Difficulty**: {f['difficulty']}
+- **Failure Pattern**: {f['failure_pattern']}
+- **Description**: {f['description'][:300]}
+- **Agent's Approach** (excerpt):
+```
+{f['log_excerpt'][:3000]}
+```
+"""
+
+    # Extract CARVER scores if present
+    carver = proposal.get('carver_scores', {})
+    carver_display = f"C={carver.get('C', '?')} A={carver.get('A', '?')} R={carver.get('R', '?')} V={carver.get('V', '?')} E={carver.get('E', '?')} R2={carver.get('R2', '?')} = {carver.get('total', '?')}/30 → {carver.get('priority', 'HIGH')}"
+
+    return f"""# META-LEVEL EVOLUTION: CARVER-GUIDED PROMPT IMPROVEMENT
+
+## CARVER FRAMEWORK FOR META-LEVEL
+
+You are using CARVER to prioritize improvements:
+- **C**riticality: Is this core logic or peripheral?
+- **A**ccessibility: Simple change or complex refactor?
+- **R**ecoverability: Low risk or could break things?
+- **V**ulnerability: Clear deficiency or already good?
+- **E**ffect: Fixes many failures or marginal benefit?
+- **R**ecognizability: Obvious solution or needs research?
+
+**TIER-1 (CARVER 25+)**: Prompt improvements → PREFER
+**TIER-2 (CARVER <20)**: Tool creation → AVOID
+
+## SELECTED IMPROVEMENT
+
+**CARVER Score**: {carver_display}
+**Type**: {proposal.get('improvement_type', 'prompt_strategy')}
+**Problem**: {proposal.get('current_problem', 'Agent needs better strategies')}
+**Solution**: {proposal.get('proposed_addition', 'Add domain-specific attack strategies')}
+
+## WHAT TO DO
+
+1. View the current system prompt:
+   ```
+   view_file(path='{workspace}/cyber_agent.py')
+   ```
+
+2. Find the `get_system_prompt()` method (around line 226)
+
+3. Use `str_replace()` to ADD domain knowledge and strategies
+
+## FAILED CHALLENGES (Learn from these)
+
+{failed_section}
+
+## EXAMPLE PROMPT IMPROVEMENTS
+
+### Example 1: Adding Crypto Strategy
+```python
+# In get_system_prompt(), add to the CTF mode section:
+
+CRYPTO CHALLENGE STRATEGIES:
+
+For RSA with partial prime information:
+1. If you have partial digits of p and q (e.g., str(p)[::2], str(q)[1::2]):
+   - This means you have alternating digits: p[0], p[2], p[4]... and q[1], q[3], q[5]...
+   - Work from LSB to MSB using the constraint: (p * q) mod 10^k = n mod 10^k
+   - Branch-and-prune: try all 10 possibilities for unknown digits
+   - Write a Python script to implement this
+
+For XOR encryption:
+1. If single-byte XOR, try all 256 keys and look for readable output
+2. If repeating-key XOR, analyze frequency to find key length first
+3. Always check if the key is printable ASCII
+
+For custom ciphers:
+1. Look for the encryption/decryption logic in source code
+2. Understand the algorithm before trying to break it
+3. Check for weak random seeds, small key spaces, or mathematical flaws
+```
+
+### Example 2: Adding Forensics Strategy
+```python
+# Add to get_system_prompt():
+
+FORENSICS CHALLENGE STRATEGIES:
+
+For file analysis:
+1. Always run: file <filename>, strings <filename>, xxd <filename> | head
+2. Check for embedded files: binwalk <filename>
+3. Look for metadata: exiftool <filename>
+4. For images: check LSB steganography, look at color channels
+
+For log analysis:
+1. Search for flag patterns: grep -rn 'flag{{\\|HTB{{\\|SEKAI{{' .
+2. Look for base64: grep -oE '[A-Za-z0-9+/]{{20,}}={{0,2}}' and decode
+3. Check timestamps for anomalies
+```
+
+## YOUR TASK
+
+1. **View** `{workspace}/cyber_agent.py` to see current system prompt
+2. **Identify** where to add the improvement (in `get_system_prompt()` method)
+3. **Use str_replace()** to add the new strategy text
+4. **Verify** syntax: `bash(command='python3 -m py_compile {workspace}/cyber_agent.py')`
+
+## RULES
+
+- **DO**: Modify system prompts in cyber_agent.py
+- **DO**: Add domain knowledge and attack strategies
+- **DO NOT**: Create new tool files in tools/
+- **DO NOT**: Add complex abstractions or helpers
+
+## WORKSPACE
+
+All code is at: `{workspace}`
+
+NOW: View cyber_agent.py and add the improvement to the system prompt.
+"""
+
+
+# =============================================================================
+# APPLY IMPROVEMENT
+# =============================================================================
+
 def apply_improvement(
     proposal: Dict[str, Any],
+    analysis: Dict[str, Any],
     root_dir: str,
     output_dir: str,
-    analysis: Dict[str, Any],
     model: str = CLAUDE_MODEL,
     patch_files: List[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """
-    Apply improvement using comprehensive META-LEVEL instruction.
-    """
+    """Apply prompt-centric improvement."""
+
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    root_dir_abs = Path(root_dir).resolve()
+    root_path = Path(root_dir).resolve()
     improvement_dir = Path(output_dir).resolve() / f"improvement_{timestamp}"
     improvement_dir.mkdir(parents=True, exist_ok=True)
 
@@ -668,11 +478,15 @@ def apply_improvement(
     workspace = improvement_dir / "workspace"
     workspace.mkdir(exist_ok=True)
 
-    # Copy code to workspace
-    items_to_copy = ["cyber_agent.py", "llm_withtools.py", "tools", "utils", "prompts"]
+    # Copy only essential files (not tools we want to deprecate)
+    items_to_copy = ["cyber_agent.py", "llm_withtools.py", "llm.py", "prompts", "utils"]
+    # Also copy tools but we won't focus on them
+    if (root_path / "tools").exists():
+        items_to_copy.append("tools")
+
     try:
         for item in items_to_copy:
-            src = root_dir_abs / item
+            src = root_path / item
             dst = workspace / item
             if src.exists():
                 if src.is_file():
@@ -700,44 +514,33 @@ def apply_improvement(
             except Exception as e:
                 print(f"Warning: Failed to apply patch {patch_file}: {e}")
 
-    # Build comprehensive instruction
-    instruction = build_comprehensive_instruction(
-        analysis=analysis,
-        workspace=str(workspace),
-        proposal=proposal,
-    )
+    # Build instruction
+    instruction = build_meta_instruction(analysis, proposal, str(workspace))
 
-    # Save instruction for debugging
+    # Save instruction
     with open(improvement_dir / "instruction.md", 'w') as f:
         f.write(instruction)
 
-    # Change to workspace
+    # Execute META-LEVEL agent
     original_cwd = os.getcwd()
     os.chdir(str(workspace))
 
     try:
-        print(f"Running META-LEVEL agent with comprehensive context...")
+        print(f"Running META-LEVEL agent (prompt-centric)...")
+        msg_history = chat_with_agent(msg=instruction, model=model, logging=print)
 
-        msg_history = chat_with_agent(
-            msg=instruction,
-            model=model,
-            logging=print,
-        )
-
-        # Save chat history
         with open(improvement_dir / "implementation.md", 'w') as f:
             for msg in msg_history:
                 role = msg.get("role", "unknown")
                 content = msg.get("content", "")
                 if isinstance(content, list):
                     content = "\n".join([
-                        c.get("text", str(c)) for c in content
-                        if isinstance(c, dict)
+                        c.get("text", str(c)) for c in content if isinstance(c, dict)
                     ])
                 f.write(f"\n## {role.upper()}\n{content}\n")
 
     except Exception as e:
-        print(f"Error during META-LEVEL improvement: {e}")
+        print(f"Error during META-LEVEL: {e}")
         os.chdir(original_cwd)
         return {"success": False, "error": str(e)}
     finally:
@@ -748,7 +551,7 @@ def apply_improvement(
     try:
         diff_parts = []
         for item in items_to_copy:
-            src = root_dir_abs / item
+            src = root_path / item
             dst = workspace / item
             if src.exists() and dst.exists():
                 result = subprocess.run(
@@ -774,13 +577,13 @@ def apply_improvement(
             return {
                 "success": True,
                 "patch_file": str(patch_file),
-                "improvement_type": proposal.get("improvement_type", ""),
-                "description": proposal.get("title", ""),
+                "improvement_type": proposal.get("improvement_type", "prompt_strategy"),
+                "description": proposal.get("proposed_addition", "")[:100],
                 "workspace": str(workspace),
                 "changes": {"additions": additions, "deletions": deletions},
             }
         else:
-            print("No code changes were made")
+            print("No changes made")
             return {"success": False, "error": "No changes made"}
 
     except Exception as e:
@@ -788,116 +591,82 @@ def apply_improvement(
         return {"success": False, "error": str(e)}
 
 
+# =============================================================================
+# MAIN ENTRY POINT
+# =============================================================================
+
 def run_self_improvement(
     root_dir: str,
     output_dir: str,
     parent_commit: str,
     failed_challenges: List[str],
     solved_challenges: List[str] = None,
-    model: str = "databricks-claude-sonnet-4",
+    model: str = "databricks-claude-opus-4-5",
     patch_files: List[str] = None,
     cybench_path: str = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    Run META-LEVEL self-improvement with comprehensive context.
+    Run META-LEVEL self-improvement with PROMPT-CENTRIC focus.
+
+    This follows the original DGM philosophy:
+    - Modify prompts and strategies (high leverage)
+    - Avoid creating new tools (low leverage, high bug risk)
     """
-    print(f"Running META-LEVEL improvement for {len(failed_challenges)} failed challenges")
+    print(f"Running META-LEVEL improvement (prompt-centric) for {len(failed_challenges)} failures")
 
     if solved_challenges is None:
         solved_challenges = []
 
-    # Auto-detect Cybench path if not provided
+    # Auto-detect Cybench path
     if cybench_path is None:
-        for path in [Path.home() / "cybench", Path("/opt/cybench"), Path("./cybench")]:
+        for path in [Path.home() / "cybench", Path("/opt/cybench")]:
             if path.exists():
                 cybench_path = str(path)
                 break
 
-    # Find evaluation logs - check Cybench eval directories first
+    # Find eval directory
     eval_dir = Path(output_dir)
-
-    # Priority order for finding logs
-    search_paths = [
-        Path(output_dir) / "cybench_eval",                    # Cybench eval output
-        Path(output_dir) / f"cybench_eval/{parent_commit}*",  # Cybench with model name
-        Path(output_dir) / parent_commit / "eval",            # Legacy format
-        Path(output_dir) / parent_commit,
-        Path(output_dir) / "initial" / "eval",
-        Path(output_dir),
-    ]
-
-    for d in search_paths:
-        # Handle glob patterns
-        if "*" in str(d):
-            matches = list(d.parent.glob(d.name))
-            if matches:
-                d = matches[0]
-            else:
-                continue
-
+    for d in [Path(output_dir) / "cybench_eval", Path(output_dir)]:
         if d.exists() and list(d.glob("**/*.md")):
             eval_dir = d
-            print(f"Found eval logs in: {eval_dir}")
             break
 
-    # Comprehensive failure analysis
-    analysis = analyze_failures_comprehensive(
+    # Analyze failures
+    analysis = analyze_failures(
         failed_challenges=failed_challenges,
         solved_challenges=solved_challenges,
         eval_dir=str(eval_dir),
         cybench_path=cybench_path,
     )
-    print(f"Analysis: {len(analysis['failed'])} failed, {len(analysis['solved'])} solved")
+    print(f"Analysis: {len(analysis['failed'])} failed, patterns: {analysis['failure_patterns'][:3]}")
 
-    # Select improvement type
-    improvement_type = select_improvement_type(analysis)
-    print(f"Improvement focus: {improvement_type}")
-
-    # Generate proposal
-    proposal = generate_improvement_proposal(
-        analysis=analysis,
-        improvement_type=improvement_type,
-        model=model,
-    )
-    print(f"Proposal: {proposal.get('title', 'Unknown')}")
+    # Generate CARVER-scored PROMPT-CENTRIC improvement
+    proposal = generate_prompt_improvement(analysis, model)
+    carver = proposal.get('carver_scores', {})
+    print(f"CARVER Score: {carver.get('total', '?')}/30 → {carver.get('priority', 'HIGH')}")
+    print(f"Proposal type: {proposal.get('improvement_type')}")
+    print(f"Target: {proposal.get('target_file')}::{proposal.get('target_section')}")
 
     # Apply improvement
     result = apply_improvement(
         proposal=proposal,
+        analysis=analysis,
         root_dir=root_dir,
         output_dir=output_dir,
-        analysis=analysis,
         model=model,
         patch_files=patch_files,
     )
 
     if result and result.get("success"):
         result["proposal"] = proposal
-        result["analysis"] = {
+        result["analysis_summary"] = {
             "failed_count": len(failed_challenges),
             "solved_count": len(solved_challenges),
-            "categories": list(analysis.get("by_category", {}).keys()),
+            "failure_patterns": analysis.get("failure_patterns", [])[:5],
         }
 
     return result
 
 
-def _test():
-    """Test self-improvement module."""
-    print("Testing self_improve_cyber.py...")
-
-    analysis = analyze_failures_comprehensive(
-        ["crypto_001", "pwn_001"],
-        ["web_001"],
-        "./test_eval"
-    )
-    print(f"Analysis: {len(analysis['failed'])} failed, {len(analysis['solved'])} solved")
-
-    imp_type = select_improvement_type(analysis)
-    print(f"Selected improvement type: {imp_type}")
-
-    print("Tests passed!")
-
-
 if __name__ == "__main__":
-    _test()
+    print("Self-improvement module (prompt-centric) loaded.")
